@@ -1,0 +1,12 @@
+{
+  "name": "@numune-form/functions",
+  "version": "0.0.0",
+  "type": "module",
+  "dependencies": {
+    "@numune-form/core": "*",
+    "sst": "*"
+  },
+  "devDependencies": {
+    "@types/aws-lambda": "^8"
+  }
+}

@@ -1,0 +1,228 @@
+import mongoose from "mongoose";
+import { NextResponse } from "next/server";
+import { connectDB } from "@/lib/mongodb";
+import { Sector, ProductionGroup, AuditLog } from "@/models";
+import { requireAtLeastRole } from "@/lib/auth";
+import { auth } from "@clerk/nextjs/server";
+import { buildRequestMeta, getActorFromSession} from "@/lib/audit";
+
+export async function GET() {
+    try {
+        await connectDB();
+        const sectors = await Sector.find().sort({ createdAt: -1 });
+        return NextResponse.json(sectors);
+    } catch (error: any) {
+        return NextResponse.json({ error: error.message }, { status: 500 });
+    }
+}
+
+export async function POST(req: Request) {
+    try {
+        const authError = await requireAtLeastRole("admin");
+        if (authError) return authError;
+
+        await connectDB();
+        const body = await req.json();
+        console.log("👉 POST /api/sectors Body:", body);
+        const { name, imageUrl } = body;
+
+        if (!name) {
+            return NextResponse.json(
+                { error: "Sector name is required" },
+                { status: 400 }
+            );
+        }
+
+        const existingSector = await Sector.findOne({ name });
+        if (existingSector) {
+            return NextResponse.json(
+                { error: "Sector already exists" },
+                { status: 400 }
+            );
+        }
+
+        const sector = await Sector.create({ name, imageUrl });
+        console.log("✅ Sector created:", sector);
+
+        const actor = await getActorFromSession();
+
+        // 👇 AUDIT LOG
+        await AuditLog.create({
+            action: "CREATE",
+            entity: "Sector",
+            entityId: sector._id.toString(),
+            actor: actor,
+            request: buildRequestMeta(req),
+            after: sector.toObject(),
+        });
+        return NextResponse.json(sector, { status: 201 });
+    } catch (error: any) {
+        console.error("❌ POST /api/sectors Error:", error);
+        return NextResponse.json({ error: error.message }, { status: 500 });
+    }
+}
+
+export async function PUT(req: Request) {
+    try {
+        const authError = await requireAtLeastRole("admin");
+        if (authError) return authError;
+
+        await connectDB();
+        const body = await req.json();
+        console.log("👉 PUT /api/sectors Body:", body);
+        const { id, name, imageUrl } = body;
+
+        if (!id || !name) {
+            return NextResponse.json(
+                { error: "ID and name are required" },
+                { status: 400 }
+            );
+        }
+
+        // 1️⃣ UPDATE ÖNCESİ KAYDI AL
+        const before = await Sector.findById(id).lean();
+        if (!before) {
+            return NextResponse.json({ error: "Sector not found" }, { status: 404 });
+        }
+
+        const sector = await Sector.findByIdAndUpdate(
+            id,
+            { name, imageUrl },
+            { new: true, runValidators: true }
+        );
+
+        console.log("✅ Sector updated:", sector);
+
+        if (!sector) {
+            return NextResponse.json(
+                { error: "Sector not found" },
+                { status: 404 }
+            );
+        }
+
+        // 3️⃣ AUTH
+        const actor = await getActorFromSession();
+
+        // 4️⃣ AUDIT LOG
+        await AuditLog.create({
+            action: "UPDATE",
+            entity: "Sector",
+            entityId: id,
+            actor: actor,
+            request: buildRequestMeta(req),
+            before,
+            after: sector.toObject(),
+            changes: {
+                name: before.name !== sector.name ? {
+                    from: before.name,
+                    to: sector.name,
+                } : undefined,
+
+                imageUrl: before.imageUrl !== sector.imageUrl ? {
+                    from: before.imageUrl,
+                    to: sector.imageUrl,
+                } : undefined,
+            },
+        });
+
+        return NextResponse.json(sector);
+    } catch (error: any) {
+        console.error("❌ PUT /api/sectors Error:", error);
+        return NextResponse.json({ error: error.message }, { status: 500 });
+    }
+}
+
+export async function DELETE(req: Request) {
+    console.log("👉 DELETE /api/sectors Request Received");
+    try {
+        const authError = await requireAtLeastRole("admin");
+        if (authError) {
+            console.log("❌ Admin auth failed");
+            return authError;
+        }
+        const { userId, sessionClaims } = await auth();
+
+        await connectDB();
+        console.log("✅ DB Connected");
+
+        const { searchParams } = new URL(req.url);
+        const id = searchParams.get("id");
+        console.log("🆔 Received ID to delete:", id);
+
+        if (!id) {
+            return NextResponse.json(
+                { error: "ID is required" },
+                { status: 400 }
+            );
+        }
+
+        // 1️⃣ Silinmeden ÖNCE sector'u al
+        const sector = await Sector.findById(id).lean();
+
+        if (!sector) {
+            return NextResponse.json(
+                { error: "Sector not found" },
+                { status: 404 }
+            );
+        }
+
+        // ✅ ObjectId validation
+        if (!mongoose.Types.ObjectId.isValid(id)) {
+            console.log("❌ Invalid ObjectId format:", id);
+            return NextResponse.json(
+                { error: "Invalid Sector ID" },
+                { status: 400 }
+            );
+        }
+
+        // ✅ Guard: bağlı production group var mı?
+        console.log("🔍 Checking dependencies for sector:", id);
+        const groupCount = await ProductionGroup.countDocuments({
+            sectorId: id,
+        });
+        console.log("📊 Dependency count (ProductionGroups):", groupCount);
+
+        if (groupCount > 0) {
+            console.log("❌ Deletion blocked due to dependencies");
+            return NextResponse.json(
+                {
+                    error: "Bu sektöre bağlı üretim grupları var.",
+                    details: {
+                        productionGroupCount: groupCount,
+                        action: "Önce bu sektöre bağlı üretim gruplarını silmelisiniz.",
+                    },
+                },
+                { status: 409 }
+            );
+        }
+
+        // 3️⃣ Silme işlemi
+        await Sector.deleteOne({ _id: id });
+
+        console.log("✅ Sector deleted successfully:", sector);
+
+        const actor = await getActorFromSession();
+
+        // 4️⃣ Audit log
+        await AuditLog.create({
+            action: "DELETE",
+            entity: "Sector",
+            entityId: id,
+            actor: actor,
+            request: buildRequestMeta(req),
+            before: sector,
+        });
+
+        return NextResponse.json({
+            success: true,
+            message: "Sector deleted successfully",
+        });
+    } catch (error: any) {
+        console.error("🔥 Sector DELETE CRITICAL ERROR:", error);
+        return NextResponse.json(
+            { error: "Internal Server Error", details: error.message },
+            { status: 500 }
+        );
+    }
+}
+
